@@ -46,7 +46,35 @@ source revision, and hash of that run's executable together before moving or
 overwriting the executable. Do not rebuild it separately to obtain the map.
 
 `native_inventory.live_elf_inputs` reads retained linker inputs in a 64-bit ELF
-LLD map. It is not yet wired to source attribution or the release workflow. The
-composer assumes trusted evidence from the same build; it cannot establish that
-a caller-supplied list of members came from the final link. Do not create an
-inventory from Cargo dependency names, headers, or archived source alone.
+LLD map. `cargo_native_candidates` matches these inputs to exact target archive
+paths in that run's Cargo messages, including cached artifacts. It returns the
+members grouped by owning Cargo package and reports unmatched inputs. A Cargo
+owner does not identify the source library within the archive: two different
+members named after `http.c` can come from libgit2 and llhttp, for example.
+
+For source-level diagnostics, `native_inventory.py --record-cc COMPILER
+[ARGUMENT ...]` forwards arguments to the compiler and records a sidecar next
+to each object from a supported `-c … -o …` invocation. Use it in a target-only
+compiler wrapper, pointing at the same compiler as the ordinary build. Keep
+the sidecars with the target build output when restoring a cache.
+`resolve_archive_sources` uses `ar` to verify that each retained archive member
+matches a recorded object by name **and** byte hash, then checks the recorded
+source checksum. It rejects missing or ambiguous evidence. Compiler response
+files, header-only attribution, and compilers that bypass the wrapper are not
+covered by this experiment.
+
+The Linux experiment can assemble these inputs into an inventory:
+
+```sh
+python3 tools/sbom/native_inventory.py --binary target/x86_64-unknown-linux-gnu/release/trustd \
+  --map "$evidence/trustd.map" --cargo-messages "$evidence/cargo.jsonl" \
+  --lock Cargo.lock --registry "${CARGO_HOME:-$HOME/.cargo}/registry" \
+  --revision "$(git rev-parse HEAD)" --output "$evidence/inventory.json"
+```
+
+Run this before moving the build output: Cargo's exact target build paths and
+their compile records must still be available. Unrecognized or unresolved
+retained inputs stop inventory generation. This experiment is not enabled in
+the release workflow and does not yet cover compiler invocations that bypass
+the recorder or native implementation supplied only through headers. Do not
+create an inventory from Cargo dependency names, headers, or archived source alone.

@@ -34,6 +34,13 @@ jobs:
           cp Cargo.lock proof/
           rustc -vV > proof/rustc.txt
           export TRUSTD_LINK_MAP_V1="$PWD/proof/trustd.map"
+          export TRUSTD_COMPILE_RECORDER="$PWD/tools/sbom/native_inventory.py"
+          cat > "$RUNNER_TEMP/trustd-cc" <<'SH'
+          #!/bin/sh
+          exec python3 "$TRUSTD_COMPILE_RECORDER" --record-cc /usr/bin/cc "$@"
+          SH
+          chmod +x "$RUNNER_TEMP/trustd-cc"
+          export CC_x86_64_unknown_linux_gnu="$RUNNER_TEMP/trustd-cc"
           cargo build --no-default-features --features trustify-trustd/trustify-ui,trustify-trustd/ui-console \
             --release --target="$TARGET" --message-format=json-render-diagnostics > proof/cargo.jsonl
           cp "target/$TARGET/release/trustd" proof/trustd
@@ -59,6 +66,26 @@ jobs:
           inputs = sorted(live_elf_inputs(path))
           path.with_name('retained-inputs.txt').write_text('\n'.join(inputs) + '\n')
           PY
+      - name: Generate same-build inventory and SBOMs
+        shell: bash
+        run: |
+          revision=$(cat proof/revision)
+          python3 tools/sbom/native_inventory.py --binary proof/trustd --map proof/trustd.map \
+            --cargo-messages proof/cargo.jsonl --lock proof/Cargo.lock \
+            --registry "${CARGO_HOME:-$HOME/.cargo}/registry" --revision "$revision" \
+            --output proof/inventory.json 2> >(tee proof/inventory-errors.txt >&2)
+          args=(--inventory proof/inventory.json --binary proof/trustd --revision "$revision"
+                --target "$TARGET" --edition standard --feature trustify-ui --feature ui-console)
+          python3 tools/sbom/enrich.py "${args[@]}" --cyclonedx proof/trustd.base.cdx.json \
+            --output proof/trustd.enriched.cdx.json
+          python3 tools/sbom/enrich.py "${args[@]}" --cyclonedx proof/trustd.enriched.cdx.json \
+            --output proof/trustd.repeated.cdx.json
+          cmp proof/trustd.enriched.cdx.json proof/trustd.repeated.cdx.json
+          python3 tools/sbom/enrich.py "${args[@]}" --spdx \
+            --source-date-epoch "$(git show -s --format=%ct HEAD)" --output proof/trustd.spdx.json
+          grep -F 'Shared library: [libssl.so.3]' proof/elf-dynamic.txt
+          grep -F 'Shared library: [libcrypto.so.3]' proof/elf-dynamic.txt
+          (cd proof && sha256sum inventory.json trustd.enriched.cdx.json trustd.spdx.json >> SHA256SUMS)
       - name: Save evidence, not a release
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7

@@ -1,6 +1,9 @@
 """Source identity checks using small synthetic Cargo archives."""
 
+import json
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -8,7 +11,15 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from native_inventory import RULES, live_elf_inputs, resolve_source, sha256
+from native_inventory import (
+    RULES,
+    cargo_native_candidates,
+    live_elf_inputs,
+    record_compile,
+    resolve_archive_sources,
+    resolve_source,
+    sha256,
+)
 
 
 class ElfMapTests(unittest.TestCase):
@@ -53,6 +64,118 @@ class ElfMapTests(unittest.TestCase):
                     link_map.write_text(text, encoding="utf-8")
                     with self.assertRaisesRegex(ValueError, error):
                         live_elf_inputs(link_map)
+
+
+class CargoAttributionTests(unittest.TestCase):
+    """Verify exact archive matching without hardcoding crate names."""
+
+    def test_cache_hit_and_duplicate_member_names(self):
+        """Keep distinct objects from a cached target archive and flag other inputs."""
+        # Given a cached target library and a host library with the same basename
+        target = "x86_64-unknown-linux-gnu"
+        release = f"/work/target/{target}/release"
+        archive = f"{release}/deps/libsample-abc.rlib"
+        host = "/work/target/release/deps/libsample-abc.rlib"
+        events = [
+            {
+                "reason": "compiler-artifact",
+                "target": {"name": "trustd"},
+                "executable": f"{release}/trustd",
+                "filenames": [f"{release}/trustd"],
+            },
+            {
+                "reason": "compiler-artifact",
+                "target": {"name": "sample"},
+                "package_id": "target-package",
+                "fresh": True,
+                "filenames": [archive],
+            },
+            {
+                "reason": "compiler-artifact",
+                "target": {"name": "sample"},
+                "package_id": "host-package",
+                "filenames": [host],
+            },
+            {"reason": "build-finished", "success": True},
+        ]
+        first, second = f"{archive}(one-http.o)", f"{archive}(two-http.o)"
+        inputs = {
+            first,
+            second,
+            f"{archive}(sample.rcgu.o)",
+            f"{host}(http.o)",
+            "/lib/new.a(extra.o)",
+        }
+        # When using the same build's event stream to attribute retained inputs
+        with tempfile.TemporaryDirectory() as directory:
+            messages = Path(directory) / "cargo.jsonl"
+            messages.write_text("\n".join(map(json.dumps, events)), encoding="utf-8")
+            owners, unresolved = cargo_native_candidates(inputs, messages, target)
+        # Then the crate owns both target members and no unknown input disappears
+        self.assertEqual(owners, {"target-package": [first, second]})
+        self.assertEqual(unresolved, ["/lib/new.a(extra.o)", f"{host}(http.o)"])
+
+    def test_rejects_incomplete_cargo_capture(self):
+        """Reject a stream without a successful final build event."""
+        with tempfile.TemporaryDirectory() as directory:
+            messages = Path(directory) / "cargo.jsonl"
+            messages.write_text(
+                '{"reason":"build-finished","success":false}\n', encoding="utf-8"
+            )
+            with self.assertRaisesRegex(
+                ValueError, "expected one successful trustd build"
+            ):
+                cargo_native_candidates(
+                    {"/lib/new.a(extra.o)"}, messages, "x86_64-unknown-linux-gnu"
+                )
+
+
+@unittest.skipUnless(shutil.which("cc") and shutil.which("ar"), "requires cc and ar")
+class CompilerEvidenceTests(unittest.TestCase):
+    """Exercise source attribution with real objects and a regular archive."""
+
+    def test_distinguishes_two_http_objects(self):
+        """Match both http.c sources to retained members and reject changed bytes."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            objects = root / "out"
+            objects.mkdir()
+            archive = root / "libgit2.a"
+            expected = {}
+            # Given two source trees with the same filename compiled into one archive
+            for name in ("git2", "llhttp"):
+                source = root / name / "http.c"
+                source.parent.mkdir()
+                source.write_text(
+                    f"int {name}_http(void) {{ return 1; }}\n", encoding="utf-8"
+                )
+                obj = objects / f"{name}-http.o"
+                self.assertEqual(
+                    record_compile("cc", ["-c", str(source), "-o", str(obj)]), 0
+                )
+                expected[obj.name] = source.resolve()
+            subprocess.run(
+                [
+                    "ar",
+                    "rcs",
+                    str(archive),
+                    *(str(objects / member) for member in expected),
+                ],
+                check=True,
+            )
+            # When resolving the two retained members, then exact sources survive the join
+            self.assertEqual(
+                resolve_archive_sources(archive, set(expected), objects), expected
+            )
+            # Source drift and missing cache records must not be mistaken for absence.
+            expected["git2-http.o"].write_text("/* changed */\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "recorded source changed"):
+                resolve_archive_sources(archive, {"git2-http.o"}, objects)
+            (objects / "llhttp-http.o.native-v1.json").unlink()
+            with self.assertRaisesRegex(
+                ValueError, "missing or ambiguous compile evidence"
+            ):
+                resolve_archive_sources(archive, {"llhttp-http.o"}, objects)
 
 
 class SourceTests(unittest.TestCase):
