@@ -1,0 +1,69 @@
+name: TC-8158 Linux proof
+
+on:
+  push:
+    branches: [tc-8158-linux-proof]
+
+permissions:
+  contents: read
+
+jobs:
+  capture:
+    if: github.repository == 'ruromero/trustify'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      TARGET: x86_64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+      - run: |
+          sudo apt install -y libssl-dev
+          rustup set auto-self-update disable
+          rustup target add "$TARGET"
+      - uses: ./.github/actions/setup-console
+      - name: Test the offline tooling
+        run: python3 -m unittest discover -s tools/sbom/tests -v
+      - name: Build once and capture link evidence
+        shell: bash
+        run: |
+          mkdir proof
+          git rev-parse HEAD > proof/revision
+          cp Cargo.lock proof/
+          rustc -vV > proof/rustc.txt
+          export TRUSTD_LINK_MAP_V1="$PWD/proof/trustd.map"
+          cargo build --no-default-features --features trustify-trustd/trustify-ui,trustify-trustd/ui-console \
+            --release --target="$TARGET" --message-format=json-render-diagnostics > proof/cargo.jsonl
+          cp "target/$TARGET/release/trustd" proof/trustd
+          readelf -d proof/trustd > proof/elf-dynamic.txt
+          (cd proof && sha256sum trustd trustd.map Cargo.lock > SHA256SUMS)
+      - name: Generate the existing release SBOM
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          curl -L --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash
+          cargo binstall -y cargo-cyclonedx --force
+          cargo cyclonedx -v --spec-version 1.5 --format json --describe binaries --target "$TARGET"
+          cp trustd/trustd_bin.cdx.json proof/trustd.base.cdx.json
+          (cd proof && sha256sum trustd.base.cdx.json >> SHA256SUMS)
+      - name: Summarize retained objects
+        shell: bash
+        run: |
+          PYTHONPATH=tools/sbom python3 - <<'PY'
+          from pathlib import Path
+          from native_inventory import live_elf_inputs
+          path = Path('proof/trustd.map')
+          inputs = sorted(live_elf_inputs(path))
+          path.with_name('retained-inputs.txt').write_text('\n'.join(inputs) + '\n')
+          PY
+      - name: Save evidence, not a release
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: tc-8158-linux-x86_64-standard
+          path: proof/
+          if-no-files-found: error
+          retention-days: 7
