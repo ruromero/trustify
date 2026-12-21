@@ -74,18 +74,6 @@ RULES = {
         "llhttp.h",
         ("LLHTTP_VERSION_MAJOR", "LLHTTP_VERSION_MINOR", "LLHTTP_VERSION_PATCH"),
     ),
-    "zlib": SourceRule("libz-sys", "zlib", "src/zlib", "zlib.h", ("ZLIB_VERSION",)),
-    "git2-zlib": SourceRule(
-        "libgit2-sys", "zlib", "libgit2/deps/zlib", "zlib.h", ("ZLIB_VERSION",), True
-    ),
-    "xxhash": SourceRule(
-        "zstd-sys",
-        "xxHash (Zstandard subset)",
-        "zstd/lib/common",
-        "xxhash.h",
-        ("XXH_VERSION_MAJOR", "XXH_VERSION_MINOR", "XXH_VERSION_RELEASE"),
-        True,
-    ),
     "xdiff": SourceRule(
         "libgit2-sys", "xdiff (libgit2 subset)", "libgit2/deps/xdiff", None, subset=True
     ),
@@ -102,13 +90,6 @@ RULES = {
         "ring",
         "Fiat Cryptography",
         "third_party/fiat",
-        None,
-        subset=True,
-    ),
-    "fiat": SourceRule(
-        "aws-lc-sys",
-        "Fiat Cryptography",
-        "aws-lc/third_party/fiat",
         None,
         subset=True,
     ),
@@ -498,15 +479,18 @@ def _source_rule(crate: str, relative: Path) -> str:
         for path in (rule.path, *rule.additional_paths)
         if rule.crate == crate and relative.is_relative_to(path)
     ]
-    # The xxHash rule uses the containing directory to verify source, but
-    # ordinary Zstandard sources in that directory do not establish xxHash.
-    if relative.name != "xxhash.c":
-        matches = [match for match in matches if match[1] != "xxhash"]
     if not matches:
         raise ValueError(f"unrecognized retained source: {crate}/{relative}")
     depth, selected = max(matches)
     if sum(other == depth for other, _ in matches) != 1:
         raise ValueError(f"ambiguous retained source: {crate}/{relative}")
+    # Do not silently credit a newly linked nested library to its parent.
+    if (
+        (selected == "git2" and relative.is_relative_to("libgit2/deps"))
+        or (selected == "aws-lc" and relative.is_relative_to("aws-lc/third_party"))
+        or (selected == "zstd" and relative.name == "xxhash.c")
+    ):
+        raise ValueError(f"unrecognized retained source: {crate}/{relative}")
     return selected
 
 

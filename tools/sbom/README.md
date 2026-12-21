@@ -10,9 +10,9 @@ python3 -m unittest discover -s tools/sbom/tests -v
 `native_inventory.resolve_source` checks a local `.crate` against the expected
 `Cargo.lock` hash, then checks the native source subtree in the build against
 the archive. The rules read native headers for AWS-LC, Zstandard, libgit2,
-libssh2, XZ/liblzma, PCRE2, llhttp, zlib and Zstandard's xxHash subset. For
-xdiff, ring's BoringSSL-derived code, and AWS-LC's Fiat Cryptography,
-s2n-bignum and jitterentropy subsets, the identity is the crate archive checksum
+libssh2, XZ/liblzma, PCRE2, and llhttp. For xdiff, psm assembly, ring's
+BoringSSL-derived code and Fiat Cryptography, and AWS-LC's s2n-bignum and
+jitterentropy subsets, the identity is the crate archive checksum
 and source path, not a guessed upstream version. Source identity **does not**
 prove inclusion in `trustd`.
 
@@ -27,7 +27,12 @@ match the inventory. Use `--cyclonedx INPUT` to compose into an existing
 CycloneDX 1.5 document, or `--spdx --source-date-epoch SECONDS` to generate
 supplemental SPDX 2.3. Both modes are offline.
 
-## Linux x86-64 capture experiment
+## Linux x86-64 release capture
+
+The standalone Linux x86-64 `trustd` and `trustd-pm` release jobs enrich their
+existing `.cdx.json` and add a supplemental `.spdx.json`. The other release
+targets and `xtask` retain their existing outputs. Only the final SBOMs are
+published, not the linker map or build records.
 
 Set `TRUSTD_LINK_MAP_V1` to a fresh absolute path in an existing directory. Run
 the standalone standard build once, with the same options as the release job:
@@ -61,9 +66,9 @@ the sidecars with the target build output when restoring a cache.
 matches a recorded object by name **and** byte hash, then checks the recorded
 source checksum. It rejects missing or ambiguous evidence. Compiler response
 files, header-only attribution, and compilers that bypass the wrapper are not
-covered by this experiment.
+covered by this capture method.
 
-The Linux experiment can assemble these inputs into an inventory:
+Assemble these inputs into an inventory:
 
 ```sh
 python3 tools/sbom/native_inventory.py --binary target/x86_64-unknown-linux-gnu/release/trustd \
@@ -74,12 +79,11 @@ python3 tools/sbom/native_inventory.py --binary target/x86_64-unknown-linux-gnu/
 
 Run this before moving the build output: Cargo's exact target build paths and
 their compile records must still be available. Unrecognized or unresolved
-retained inputs stop inventory generation. This experiment is not enabled in
-the release workflow and does not yet cover compiler invocations that bypass
-the recorder or native implementation supplied only through headers. Do not
+retained inputs stop inventory generation. Keep rules only for sources observed
+in the covered release builds; update the rules and tests when linked sources
+change. A rule that isn't used in one build does not fail that build. Do not
 create an inventory from Cargo dependency names, headers, or archived source alone.
 
 For an x86-64 `-pm` build, add `--features pm` to the build and `--edition pm`
 to the inventory command. The link inventory does not describe the separate
-PostgreSQL payload. ARM64 map capture is experimental; the collector still
-requires an x86-64 ELF LLD map.
+PostgreSQL payload. The collector requires an x86-64 ELF LLD map.

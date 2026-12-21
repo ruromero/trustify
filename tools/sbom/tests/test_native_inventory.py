@@ -259,6 +259,17 @@ class SourceTests(unittest.TestCase):
             ["bundled", "garage-door", "pm", "trustify-ui", "ui-console"],
         )
 
+    def test_does_not_attribute_unknown_subsets_to_parent(self):
+        """Reject linked third-party sources that have no reviewed rule."""
+        for crate, relative in (
+            ("libgit2-sys", "libgit2/deps/zlib/zutil.c"),
+            ("aws-lc-sys", "aws-lc/third_party/fiat/example.c"),
+            ("zstd-sys", "zstd/lib/common/xxhash.c"),
+        ):
+            with self.subTest(crate=crate, relative=relative):
+                with self.assertRaisesRegex(ValueError, "unrecognized retained source"):
+                    _source_rule(crate, Path(relative))
+
     def test_subset_does_not_invent_release(self):
         """Use a source-qualified identity for xdiff without inventing a version."""
         # Given the vendored xdiff directory
@@ -285,18 +296,20 @@ class SourceTests(unittest.TestCase):
     def test_rejects_archive_checksum_mismatch(self):
         """Reject a local archive that does not match the expected lockfile hash."""
         # Given a valid local archive but a different expected checksum
-        archive, source, _ = self._fixture("zlib", '#define ZLIB_VERSION "1.4"\n')
+        archive, source, _ = self._fixture("ssh2", '#define LIBSSH2_VERSION "1.4"\n')
         # When/Then resolution fails before accepting the source version
         with self.assertRaisesRegex(ValueError, "Cargo.lock source checksum mismatch"):
-            resolve_source("zlib", "0.0.1", "f" * 64, archive, source)
+            resolve_source("ssh2", "0.0.1", "f" * 64, archive, source)
 
     def test_rejects_mismatched_build_source(self):
         """The source actually used must match the verified archive."""
         # Given a valid archive and a locally modified source tree
-        archive, source, header = self._fixture("zlib", '#define ZLIB_VERSION "1.4"\n')
-        header.write_text('#define ZLIB_VERSION "1.5"\n', encoding="utf-8")
+        archive, source, header = self._fixture(
+            "ssh2", '#define LIBSSH2_VERSION "1.4"\n'
+        )
+        header.write_text('#define LIBSSH2_VERSION "1.5"\n', encoding="utf-8")
         # When/Then resolution reports the divergence rather than accepting either version
         with self.assertRaisesRegex(
             ValueError, "build source differs from verified crate"
         ):
-            resolve_source("zlib", "0.0.1", sha256(archive), archive, source)
+            resolve_source("ssh2", "0.0.1", sha256(archive), archive, source)

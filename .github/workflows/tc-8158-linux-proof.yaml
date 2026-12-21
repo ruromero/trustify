@@ -1,139 +1,239 @@
-name: TC-8158 Linux proof
-
+name: TC-8158 release wiring proof
 on:
   push:
     branches: [tc-8158-linux-proof]
-
 permissions:
   contents: read
-
 jobs:
-  capture:
+  build:
+    name: Build
     if: github.repository == 'ruromero/trustify'
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90
+    runs-on: ${{ matrix.os }}
+
     strategy:
       fail-fast: false
       matrix:
-        edition: [standard, pm]
-        target: [x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu]
+        edition: [ "", "-pm" ]
+        target:
+          - x86_64-unknown-linux-gnu
         include:
           - target: x86_64-unknown-linux-gnu
-            runner: ubuntu-24.04
-          - target: aarch64-unknown-linux-gnu
-            runner: ubuntu-24.04-arm
+            os: ubuntu-24.04
+            install: |
+              sudo apt install -y libssl-dev
     env:
-      TARGET: ${{ matrix.target }}
-      EDITION: ${{ matrix.edition }}
+      dirname: "trustd${{ matrix.edition }}-0.0.0-proof-${{ matrix.target }}"
+
     steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
+      - name: Checkout
+        uses: actions/checkout@v7
+
       - uses: ./.github/actions/setup-rust
-      - run: |
-          sudo apt install -y libssl-dev
+
+      - name: Setup | Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ matrix.target }}-${{ matrix.edition }}
+          # Native attribution needs compiler records from the same build.
+          cache-targets: ${{ matrix.target != 'x86_64-unknown-linux-gnu' }}
+
+      - name: Export GitHub Actions cache environment variables for vcpkg
+        uses: actions/github-script@v9
+        if: runner.os == 'Windows'
+        with:
+          script: |
+            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
+            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
+            core.exportVariable('VCPKG_BINARY_SOURCES', 'clear;x-gha,readwrite');
+
+      - name: Install dependencies
+        if: matrix.install != ''
+        run: ${{ matrix.install }}
+
+      - name: Disable rustup self-update
+        # workaround for: https://github.com/rust-lang/rustup/issues/3709
+        run: |
           rustup set auto-self-update disable
-          rustup target add "$TARGET"
+
+      - name: Setup Rust target
+        run: |
+          rustup target add ${{ matrix.target }}
+
+      - name: Setup cargo-binstall (Linux)
+        if: runner.os != 'Windows'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          curl -L --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash
+
+      - name: Setup cargo-binstall (Windows)
+        if: runner.os == 'Windows'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          Set-ExecutionPolicy Unrestricted -Scope Process; iex (iwr "https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.ps1").Content
+
+      # Workaround for https://github.com/actions/runner-images/issues/12432
+      # from https://github.com/rust-lang/rust/issues/141626#issuecomment-2919419236
+      # Visual Studio bug tracker https://developercommunity.visualstudio.com/t/Regression-from-1943:-linkexe-crashes/10912960
+      - name: Setup RUSTFLAGS (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/github-script@v9
+        with:
+          script: |
+            core.exportVariable('RUSTFLAGS', '-Csymbol-mangling-version=v0');
+
+      - run: mkdir -p upload
+
       - uses: ./.github/actions/setup-console
-      - name: Test the offline tooling
-        run: python3 -m unittest discover -s tools/sbom/tests -v
-      - name: Build once and capture link evidence
+
+      - name: Build | Build
         shell: bash
         env:
-          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }} # required for retrieving postgres
         run: |
-          mkdir proof
-          git rev-parse HEAD > proof/revision
-          cp Cargo.lock proof/
-          rustc -vV > proof/rustc.txt
-          export TRUSTD_LINK_MAP_V1="$PWD/proof/trustd.map"
-          export TRUSTD_COMPILE_RECORDER="$PWD/tools/sbom/native_inventory.py"
-          cat > "$RUNNER_TEMP/trustd-cc" <<'SH'
+          set -x
+
+          CMD="cargo"
+
+          # build options
+
+          OPTS="--no-default-features --features trustify-trustd/trustify-ui,trustify-trustd/ui-console --release"
+
+          if [[ "${{ matrix.edition }}" == "-pm" ]]; then
+            OPTS="$OPTS --features pm"
+          fi
+
+          OPTS="$OPTS ${{ matrix.args }}"
+
+          if [[ -n "${{ matrix.target }}" ]]; then
+            OPTS="$OPTS --target=${{ matrix.target }}"
+          fi
+
+          if [[ "${{ matrix.target }}" == x86_64-unknown-linux-gnu ]]; then
+            evidence="$RUNNER_TEMP/trustd-native-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            mkdir "$evidence"
+            export TRUSTD_LINK_MAP_V1="$evidence/trustd.map"
+            export TRUSTD_COMPILE_RECORDER="$PWD/tools/sbom/native_inventory.py"
+            export CC_x86_64_unknown_linux_gnu="$evidence/cc"
+            cat > "$CC_x86_64_unknown_linux_gnu" <<'SH'
           #!/bin/sh
           exec python3 "$TRUSTD_COMPILE_RECORDER" --record-cc /usr/bin/cc "$@"
           SH
-          chmod +x "$RUNNER_TEMP/trustd-cc"
-          export "CC_${TARGET//-/_}=$RUNNER_TEMP/trustd-cc"
-          args=(--no-default-features --features trustify-trustd/trustify-ui,trustify-trustd/ui-console
-                --release --target="$TARGET" --message-format=json-render-diagnostics)
-          if [[ "$EDITION" == pm ]]; then args+=(--features pm); fi
-          cargo build "${args[@]}" > proof/cargo.jsonl
-          cp "target/$TARGET/release/trustd" proof/trustd
-          readelf -d proof/trustd > proof/elf-dynamic.txt
-          (cd proof && sha256sum trustd trustd.map Cargo.lock > SHA256SUMS)
-      - name: Generate the existing release SBOM
+            chmod +x "$CC_x86_64_unknown_linux_gnu"
+            ${CMD} build ${OPTS} --message-format=json-render-diagnostics > "$evidence/cargo.jsonl"
+          else
+            ${CMD} build ${OPTS}
+          fi
+
+      - name: Install cargo-cyclonedx
         shell: bash
         env:
-          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          curl -L --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash
           cargo binstall -y cargo-cyclonedx --force
-          cargo cyclonedx -v --spec-version 1.5 --format json --describe binaries --target "$TARGET"
-          cp trustd/trustd_bin.cdx.json proof/trustd.base.cdx.json
-          (cd proof && sha256sum trustd.base.cdx.json >> SHA256SUMS)
-      - name: Summarize retained objects
-        if: matrix.target == 'x86_64-unknown-linux-gnu'
+
+      - name: Create SBOM
         shell: bash
         run: |
-          PYTHONPATH=tools/sbom python3 - <<'PY'
-          from pathlib import Path
-          from native_inventory import live_elf_inputs
-          path = Path('proof/trustd.map')
-          inputs = sorted(live_elf_inputs(path))
-          path.with_name('retained-inputs.txt').write_text('\n'.join(inputs) + '\n')
-          PY
-      - name: Generate same-build inventory and SBOMs
+          cargo cyclonedx -v --spec-version 1.5 --format json --describe binaries --target "${{ matrix.target }}"
+
+          mv trustd/trustd_bin.cdx.json "upload/trustd${{ matrix.edition }}-0.0.0-proof-${{ matrix.target }}.cdx.json"
+          mv xtask/xtask_bin.cdx.json "upload/xtask${{ matrix.edition }}-0.0.0-proof-${{ matrix.target }}.cdx.json"
+
+      - name: Enrich trustd SBOM with linked native libraries
         if: matrix.target == 'x86_64-unknown-linux-gnu'
-        shell: bash
-        run: |
-          revision=$(cat proof/revision)
-          python3 tools/sbom/native_inventory.py --binary proof/trustd --map proof/trustd.map \
-            --cargo-messages proof/cargo.jsonl --lock proof/Cargo.lock \
-            --registry "${CARGO_HOME:-$HOME/.cargo}/registry" --revision "$revision" \
-            --edition "$EDITION" --output proof/inventory.json 2> >(tee proof/inventory-errors.txt >&2)
-          args=(--inventory proof/inventory.json --binary proof/trustd --revision "$revision"
-                --target "$TARGET" --edition "$EDITION" --feature trustify-ui --feature ui-console)
-          if [[ "$EDITION" == pm ]]; then args+=(--feature pm --feature bundled --feature garage-door); fi
-          python3 tools/sbom/enrich.py "${args[@]}" --cyclonedx proof/trustd.base.cdx.json \
-            --output proof/trustd.enriched.cdx.json
-          python3 tools/sbom/enrich.py "${args[@]}" --cyclonedx proof/trustd.enriched.cdx.json \
-            --output proof/trustd.repeated.cdx.json
-          cmp proof/trustd.enriched.cdx.json proof/trustd.repeated.cdx.json
-          python3 tools/sbom/enrich.py "${args[@]}" --spdx \
-            --source-date-epoch "$(git show -s --format=%ct HEAD)" --output proof/trustd.spdx.json
-          grep -F 'Shared library: [libssl.so.3]' proof/elf-dynamic.txt
-          grep -F 'Shared library: [libcrypto.so.3]' proof/elf-dynamic.txt
-          (cd proof && sha256sum inventory.json trustd.enriched.cdx.json trustd.spdx.json >> SHA256SUMS)
-      - name: Verify warm attribution
-        if: matrix.target == 'x86_64-unknown-linux-gnu' && matrix.edition == 'standard'
         shell: bash
         env:
-          GITHUB_TOKEN: ${{ github.token }}
+          TARGET: ${{ matrix.target }}
+          EDITION_SUFFIX: ${{ matrix.edition }}
         run: |
-          export TRUSTD_COMPILE_RECORDER="$PWD/tools/sbom/native_inventory.py"
-          export "CC_${TARGET//-/_}=$RUNNER_TEMP/trustd-cc"
-          export TRUSTD_LINK_MAP_V1="$PWD/proof/trustd.warm.map"
-          cargo build --no-default-features --features trustify-trustd/trustify-ui,trustify-trustd/ui-console \
-            --release --target="$TARGET" --message-format=json-render-diagnostics > proof/cargo.warm.jsonl
-          cp "target/$TARGET/release/trustd" proof/trustd.warm
-          python3 tools/sbom/native_inventory.py --binary proof/trustd.warm --map proof/trustd.warm.map \
-            --cargo-messages proof/cargo.warm.jsonl --lock proof/Cargo.lock \
-            --registry "${CARGO_HOME:-$HOME/.cargo}/registry" --revision "$(cat proof/revision)" \
-            --output proof/inventory.warm.json
-          python3 - <<'PY'
-          import json
-          from pathlib import Path
-          load = lambda name: json.loads(Path('proof', name).read_text())
-          assert load('inventory.json')['components'] == load('inventory.warm.json')['components']
-          events = [json.loads(line) for line in Path('proof/cargo.warm.jsonl').read_text().splitlines()]
-          assert any(e.get('fresh') and '#libgit2-sys@' in e.get('package_id', '') for e in events)
-          PY
-          (cd proof && sha256sum trustd.warm trustd.warm.map inventory.warm.json >> SHA256SUMS)
-      - name: Save evidence, not a release
-        if: ${{ !cancelled() }}
+          evidence="$RUNNER_TEMP/trustd-native-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          binary="target/$TARGET/release/trustd"
+          revision=$(git rev-parse HEAD)
+          edition=standard
+          features=(--feature trustify-ui --feature ui-console)
+          if [[ "$EDITION_SUFFIX" == -pm ]]; then
+            edition=pm
+            features+=(--feature bundled --feature garage-door --feature pm)
+          fi
+
+          python3 tools/sbom/native_inventory.py --binary "$binary" --map "$evidence/trustd.map" \
+            --cargo-messages "$evidence/cargo.jsonl" --lock Cargo.lock \
+            --registry "${CARGO_HOME:-$HOME/.cargo}/registry" --revision "$revision" \
+            --edition "$edition" --output "$evidence/inventory.json"
+
+          args=(--inventory "$evidence/inventory.json" --binary "$binary" --revision "$revision"
+                --target "$TARGET" --edition "$edition" "${features[@]}")
+          python3 tools/sbom/enrich.py "${args[@]}" --cyclonedx "upload/$dirname.cdx.json" \
+            --output "$evidence/trustd.cdx.json"
+          python3 tools/sbom/enrich.py "${args[@]}" --spdx \
+            --source-date-epoch "$(git show -s --format=%ct HEAD)" --output "upload/$dirname.spdx.json"
+          mv "$evidence/trustd.cdx.json" "upload/$dirname.cdx.json"
+
+      - name: Move binary
+        shell: bash
+        run: |
+
+          for output_binary_name in trustd xtask; do
+
+            download_binary_name="${output_binary_name}${{ matrix.edition }}"
+            dirname="${output_binary_name}${{ matrix.edition }}-0.0.0-proof-${{ matrix.target }}"
+
+            mkdir -p "pack/$dirname"
+
+            # if we have an alternate target, there is a sub-directory
+            if [[ -f "target/release/${output_binary_name}${{ matrix.ext }}" ]]; then
+              SRC="target/release/${output_binary_name}${{ matrix.ext }}"
+            elif [[ -f "target/${{ matrix.target }}/release/${output_binary_name}${{ matrix.ext }}" ]]; then
+              SRC="target/${{ matrix.target }}/release/${output_binary_name}${{ matrix.ext }}"
+            else
+              echo "Unable to find output"
+              find target
+              false # stop build
+            fi
+
+            # stage for upload
+            mv -v "${SRC}" "pack/${dirname}/${download_binary_name}${{ matrix.ext }}"
+            cp LICENSE "pack/${dirname}/"
+
+          done
+
+      - name: Archive
+        working-directory: pack
+        shell: bash
+        run: |
+          for dir in */; do
+            # Remove trailing slash from directory name
+            dirname=${dir%/}
+
+            # Create a zip file for the sub-directory
+            if [[ "${{matrix.archive}}" == "zip" ]]; then
+              7z a "../upload/${dirname}.zip" "$dir"
+            else
+              tar czvf ../upload/${dirname}.tar.gz "$dir"
+            fi
+          done
+
+      - name: Verify staged release filenames
+        shell: bash
+        run: |
+          test -s "upload/$dirname.cdx.json"
+          test -s "upload/$dirname.spdx.json"
+          test -s "upload/$dirname.tar.gz"
+          test -s "upload/xtask${{ matrix.edition }}-0.0.0-proof-${{ matrix.target }}.cdx.json"
+          test ! -e "upload/xtask${{ matrix.edition }}-0.0.0-proof-${{ matrix.target }}.spdx.json"
+
+      - name: Upload binary (trustd)
         uses: actions/upload-artifact@v7
         with:
-          name: tc-8158-${{ matrix.target }}-${{ matrix.edition }}
-          path: proof/
+          name: trustd${{ matrix.edition }}-${{ matrix.target }}
+          path: upload/trustd*
           if-no-files-found: error
-          retention-days: 7
+
+      - name: Upload binary (xtask)
+        uses: actions/upload-artifact@v7
+        with:
+          name: xtask${{ matrix.edition }}-${{ matrix.target }}
+          path: upload/xtask*
+          if-no-files-found: error
