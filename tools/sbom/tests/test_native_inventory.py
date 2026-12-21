@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from native_inventory import (
     RULES,
+    _linux_release_features,
     _source_rule,
     cargo_native_candidates,
     live_elf_inputs,
@@ -240,9 +241,23 @@ class SourceTests(unittest.TestCase):
         archive, source, _ = self._fixture(key, "/* vendored assembly fixture */\n")
         component = resolve_source(key, "0.0.1", sha256(archive), archive, source)
         # Then report the vendored subset, not a standalone release or AWS-LC's copy
-        self.assertEqual(component["name"], "Fiat Cryptography (ring subset)")
+        self.assertEqual(component["name"], "Fiat Cryptography")
         self.assertEqual(component["source_path"], "ring-0.0.1/third_party/fiat")
+        self.assertEqual(
+            component["description"],
+            "Vendored subset from ring-0.0.1/third_party/fiat.",
+        )
         self.assertIsNone(component["version"])
+
+    def test_linux_release_features(self):
+        """Bind standard and pm to their distinct Cargo feature sets."""
+        self.assertEqual(
+            _linux_release_features("standard"), ["trustify-ui", "ui-console"]
+        )
+        self.assertEqual(
+            _linux_release_features("pm"),
+            ["bundled", "garage-door", "pm", "trustify-ui", "ui-console"],
+        )
 
     def test_subset_does_not_invent_release(self):
         """Use a source-qualified identity for xdiff without inventing a version."""

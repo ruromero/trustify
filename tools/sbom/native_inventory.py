@@ -100,14 +100,14 @@ RULES = {
     "psm": SourceRule("psm", "psm (native assembly)", "src/arch", None, subset=True),
     "ring-fiat": SourceRule(
         "ring",
-        "Fiat Cryptography (ring subset)",
+        "Fiat Cryptography",
         "third_party/fiat",
         None,
         subset=True,
     ),
     "fiat": SourceRule(
         "aws-lc-sys",
-        "Fiat Cryptography (AWS-LC subset)",
+        "Fiat Cryptography",
         "aws-lc/third_party/fiat",
         None,
         subset=True,
@@ -449,6 +449,11 @@ def resolve_source(
     version, snapshot = (
         _version(rule_id, rule, header) if rule.header else (None, False)
     )
+    description = (
+        f"Vendored subset from {crate}/{rule.path}."
+        if rule.subset
+        else f"Bundled native code from {crate}/{rule.path}."
+    )
     return {
         "name": rule.name,
         "version": version,
@@ -456,7 +461,7 @@ def resolve_source(
         "source_sha256": checksum,
         "source_qualified": rule.subset or snapshot,
         "crate_vcs": vcs.get("git", {}),
-        "description": f"Bundled native code from {crate}/{rule.path}.",
+        "description": description,
     }
 
 
@@ -546,6 +551,15 @@ def _registry_components(
     ]
 
 
+def _linux_release_features(edition: str) -> list[str]:
+    features = ["trustify-ui", "ui-console"]
+    if edition == "pm":
+        return ["bundled", "garage-door", "pm", *features]
+    if edition == "standard":
+        return features
+    raise ValueError(f"unsupported Linux release edition: {edition}")
+
+
 def collect_linux_inventory(
     binary: Path,
     map_file: Path,
@@ -553,9 +567,11 @@ def collect_linux_inventory(
     lock: Path,
     registry: Path,
     revision: str,
+    edition: str = "standard",
 ) -> dict:
-    """Collect covered native components from one Linux x86-64 standard build or fail."""
+    """Collect linked native components from one Linux x86-64 release build or fail."""
     target = "x86_64-unknown-linux-gnu"
+    expected_features = _linux_release_features(edition)
     owners, unmatched = cargo_native_candidates(
         live_elf_inputs(map_file), messages, target
     )
@@ -571,9 +587,9 @@ def collect_linux_inventory(
     features = sorted(artifact["features"])
     digest = sha256(binary)
     executable = Path(artifact["executable"])
-    if features != ["trustify-ui", "ui-console"] or sha256(executable) != digest:
+    if features != expected_features or sha256(executable) != digest:
         raise ValueError(
-            "expected the executable from the Linux standard release build"
+            f"expected the executable from the Linux {edition} release build with {expected_features}"
         )
     outputs = _target_outputs(events, executable.parent)
     with lock.open("rb") as stream:
@@ -604,7 +620,7 @@ def collect_linux_inventory(
             "binary_sha256": digest,
             "revision": revision,
             "target": target,
-            "edition": "standard",
+            "edition": edition,
             "features": features,
         },
         "link_map_sha256": sha256(map_file),
@@ -620,6 +636,7 @@ def main() -> None:
     for name in ("binary", "map", "cargo-messages", "lock", "registry", "output"):
         parser.add_argument(f"--{name}", type=Path, required=True)
     parser.add_argument("--revision", required=True)
+    parser.add_argument("--edition", choices=("standard", "pm"), default="standard")
     args = parser.parse_args()
     try:
         inventory = collect_linux_inventory(
@@ -629,6 +646,7 @@ def main() -> None:
             args.lock,
             args.registry,
             args.revision,
+            args.edition,
         )
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         parser.exit(1, f"native inventory: {exc}\n")

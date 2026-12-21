@@ -78,3 +78,8 @@ retained inputs stop inventory generation. This experiment is not enabled in
 the release workflow and does not yet cover compiler invocations that bypass
 the recorder or native implementation supplied only through headers. Do not
 create an inventory from Cargo dependency names, headers, or archived source alone.
+
+For an x86-64 `-pm` build, add `--features pm` to the build and `--edition pm`
+to the inventory command. The link inventory does not describe the separate
+PostgreSQL payload. ARM64 map capture is experimental; the collector still
+requires an x86-64 ELF LLD map.

@@ -26,7 +26,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })?;
 
     let target = var("TARGET")?;
-    if target != "x86_64-unknown-linux-gnu" {
+    if !matches!(
+        target.as_str(),
+        "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu"
+    ) {
         return Err(Error::new(
             ErrorKind::Unsupported,
             format!("{MAP_ENV} does not yet support {target}"),

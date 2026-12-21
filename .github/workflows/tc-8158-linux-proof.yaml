@@ -10,10 +10,21 @@ permissions:
 jobs:
   capture:
     if: github.repository == 'ruromero/trustify'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        edition: [standard, pm]
+        target: [x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu]
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
     env:
-      TARGET: x86_64-unknown-linux-gnu
+      TARGET: ${{ matrix.target }}
+      EDITION: ${{ matrix.edition }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -28,6 +39,8 @@ jobs:
         run: python3 -m unittest discover -s tools/sbom/tests -v
       - name: Build once and capture link evidence
         shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           mkdir proof
           git rev-parse HEAD > proof/revision
@@ -40,9 +53,11 @@ jobs:
           exec python3 "$TRUSTD_COMPILE_RECORDER" --record-cc /usr/bin/cc "$@"
           SH
           chmod +x "$RUNNER_TEMP/trustd-cc"
-          export CC_x86_64_unknown_linux_gnu="$RUNNER_TEMP/trustd-cc"
-          cargo build --no-default-features --features trustify-trustd/trustify-ui,trustify-trustd/ui-console \
-            --release --target="$TARGET" --message-format=json-render-diagnostics > proof/cargo.jsonl
+          export "CC_${TARGET//-/_}=$RUNNER_TEMP/trustd-cc"
+          args=(--no-default-features --features trustify-trustd/trustify-ui,trustify-trustd/ui-console
+                --release --target="$TARGET" --message-format=json-render-diagnostics)
+          if [[ "$EDITION" == pm ]]; then args+=(--features pm); fi
+          cargo build "${args[@]}" > proof/cargo.jsonl
           cp "target/$TARGET/release/trustd" proof/trustd
           readelf -d proof/trustd > proof/elf-dynamic.txt
           (cd proof && sha256sum trustd trustd.map Cargo.lock > SHA256SUMS)
@@ -57,6 +72,7 @@ jobs:
           cp trustd/trustd_bin.cdx.json proof/trustd.base.cdx.json
           (cd proof && sha256sum trustd.base.cdx.json >> SHA256SUMS)
       - name: Summarize retained objects
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
         shell: bash
         run: |
           PYTHONPATH=tools/sbom python3 - <<'PY'
@@ -67,15 +83,17 @@ jobs:
           path.with_name('retained-inputs.txt').write_text('\n'.join(inputs) + '\n')
           PY
       - name: Generate same-build inventory and SBOMs
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
         shell: bash
         run: |
           revision=$(cat proof/revision)
           python3 tools/sbom/native_inventory.py --binary proof/trustd --map proof/trustd.map \
             --cargo-messages proof/cargo.jsonl --lock proof/Cargo.lock \
             --registry "${CARGO_HOME:-$HOME/.cargo}/registry" --revision "$revision" \
-            --output proof/inventory.json 2> >(tee proof/inventory-errors.txt >&2)
+            --edition "$EDITION" --output proof/inventory.json 2> >(tee proof/inventory-errors.txt >&2)
           args=(--inventory proof/inventory.json --binary proof/trustd --revision "$revision"
-                --target "$TARGET" --edition standard --feature trustify-ui --feature ui-console)
+                --target "$TARGET" --edition "$EDITION" --feature trustify-ui --feature ui-console)
+          if [[ "$EDITION" == pm ]]; then args+=(--feature pm --feature bundled --feature garage-door); fi
           python3 tools/sbom/enrich.py "${args[@]}" --cyclonedx proof/trustd.base.cdx.json \
             --output proof/trustd.enriched.cdx.json
           python3 tools/sbom/enrich.py "${args[@]}" --cyclonedx proof/trustd.enriched.cdx.json \
@@ -86,11 +104,36 @@ jobs:
           grep -F 'Shared library: [libssl.so.3]' proof/elf-dynamic.txt
           grep -F 'Shared library: [libcrypto.so.3]' proof/elf-dynamic.txt
           (cd proof && sha256sum inventory.json trustd.enriched.cdx.json trustd.spdx.json >> SHA256SUMS)
+      - name: Verify warm attribution
+        if: matrix.target == 'x86_64-unknown-linux-gnu' && matrix.edition == 'standard'
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          export TRUSTD_COMPILE_RECORDER="$PWD/tools/sbom/native_inventory.py"
+          export "CC_${TARGET//-/_}=$RUNNER_TEMP/trustd-cc"
+          export TRUSTD_LINK_MAP_V1="$PWD/proof/trustd.warm.map"
+          cargo build --no-default-features --features trustify-trustd/trustify-ui,trustify-trustd/ui-console \
+            --release --target="$TARGET" --message-format=json-render-diagnostics > proof/cargo.warm.jsonl
+          cp "target/$TARGET/release/trustd" proof/trustd.warm
+          python3 tools/sbom/native_inventory.py --binary proof/trustd.warm --map proof/trustd.warm.map \
+            --cargo-messages proof/cargo.warm.jsonl --lock proof/Cargo.lock \
+            --registry "${CARGO_HOME:-$HOME/.cargo}/registry" --revision "$(cat proof/revision)" \
+            --output proof/inventory.warm.json
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          load = lambda name: json.loads(Path('proof', name).read_text())
+          assert load('inventory.json')['components'] == load('inventory.warm.json')['components']
+          events = [json.loads(line) for line in Path('proof/cargo.warm.jsonl').read_text().splitlines()]
+          assert any(e.get('fresh') and '#libgit2-sys@' in e.get('package_id', '') for e in events)
+          PY
+          (cd proof && sha256sum trustd.warm trustd.warm.map inventory.warm.json >> SHA256SUMS)
       - name: Save evidence, not a release
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
         with:
-          name: tc-8158-linux-x86_64-standard
+          name: tc-8158-${{ matrix.target }}-${{ matrix.edition }}
           path: proof/
           if-no-files-found: error
           retention-days: 7
