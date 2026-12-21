@@ -98,6 +98,13 @@ RULES = {
         additional_paths=("pregenerated",),
     ),
     "psm": SourceRule("psm", "psm (native assembly)", "src/arch", None, subset=True),
+    "ring-fiat": SourceRule(
+        "ring",
+        "Fiat Cryptography (ring subset)",
+        "third_party/fiat",
+        None,
+        subset=True,
+    ),
     "fiat": SourceRule(
         "aws-lc-sys",
         "Fiat Cryptography (AWS-LC subset)",

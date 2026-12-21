@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from native_inventory import (
     RULES,
+    _source_rule,
     cargo_native_candidates,
     live_elf_inputs,
     record_compile,
@@ -229,6 +230,19 @@ class SourceTests(unittest.TestCase):
             component["crate_vcs"],
             {"sha1": "1234567890123456789012345678901234567890", "dirty": True},
         )
+
+    def test_ring_fiat_subset(self):
+        """Attribute retained Fiat assembly to ring's exact vendored snapshot."""
+        # Given the source path reported by the Linux proof
+        source_path = Path("third_party/fiat/asm/fiat_curve25519_adx_mul.S")
+        # When resolving that source and verifying its archive
+        key = _source_rule("ring", source_path)
+        archive, source, _ = self._fixture(key, "/* vendored assembly fixture */\n")
+        component = resolve_source(key, "0.0.1", sha256(archive), archive, source)
+        # Then report the vendored subset, not a standalone release or AWS-LC's copy
+        self.assertEqual(component["name"], "Fiat Cryptography (ring subset)")
+        self.assertEqual(component["source_path"], "ring-0.0.1/third_party/fiat")
+        self.assertIsNone(component["version"])
 
     def test_subset_does_not_invent_release(self):
         """Use a source-qualified identity for xdiff without inventing a version."""
