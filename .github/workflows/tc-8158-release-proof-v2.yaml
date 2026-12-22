@@ -28,7 +28,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
         with:
-          ref: e8386be97015fd3ee086648175155438b9e93c79
+          ref: 8549ee3974d65e9d060679302651e1c1493532f6
       - uses: ./.github/actions/setup-rust
         with:
           components: ${{ matrix.target == 'x86_64-unknown-linux-gnu' && 'clippy,rustfmt' || '' }}
