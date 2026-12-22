@@ -1,0 +1,441 @@
+name: TC-8158 cold and warm release proof
+on:
+  push:
+    branches:
+      - tc-8158-release-proof-v2
+permissions:
+  contents: read
+jobs:
+  build:
+    name: Build
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        edition:
+          - ""
+          - -pm
+        target:
+          - x86_64-unknown-linux-gnu
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+            install: |
+              sudo apt install -y libssl-dev
+    env:
+      dirname: trustd${{ matrix.edition }}-0.0.0-proof-${{ matrix.target }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: e8386be97015fd3ee086648175155438b9e93c79
+      - uses: ./.github/actions/setup-rust
+        with:
+          components: ${{ matrix.target == 'x86_64-unknown-linux-gnu' && 'clippy,rustfmt' || '' }}
+      - name: Export GitHub Actions cache environment variables for vcpkg
+        uses: actions/github-script@v9
+        if: runner.os == 'Windows'
+        with:
+          script: |
+            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
+            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
+            core.exportVariable('VCPKG_BINARY_SOURCES', 'clear;x-gha,readwrite');
+      - name: Install dependencies
+        if: matrix.install != ''
+        run: ${{ matrix.install }}
+      - name: Disable rustup self-update
+        run: |
+          rustup set auto-self-update disable
+      - name: Setup Rust target
+        run: |
+          rustup target add ${{ matrix.target }}
+      - name: Check native SBOM tool
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        shell: bash
+        run: |
+          manifest=tools/sbom/Cargo.toml
+          target_dir="$RUNNER_TEMP/trustd-native-v1/tool"
+          cargo fmt --manifest-path "$manifest" -- --check
+          cargo clippy --locked --manifest-path "$manifest" --target-dir "$target_dir" --all-targets -- \
+            -D warnings -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic \
+            -D clippy::todo -D clippy::unimplemented -W clippy::absolute_paths
+          cargo test --locked --manifest-path "$manifest" --target-dir "$target_dir"
+      - name: Setup cargo-binstall (Linux)
+        if: runner.os != 'Windows'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          curl -L --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash
+      - name: Setup cargo-binstall (Windows)
+        if: runner.os == 'Windows'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          Set-ExecutionPolicy Unrestricted -Scope Process; iex (iwr "https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.ps1").Content
+      - name: Setup RUSTFLAGS (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/github-script@v9
+        with:
+          script: |
+            core.exportVariable('RUSTFLAGS', '-Csymbol-mangling-version=v0');
+      - run: mkdir -p upload
+      - uses: ./.github/actions/setup-console
+      - name: Build | Build
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -x
+
+          CMD="cargo"
+
+          # build options
+
+          OPTS="--no-default-features --features trustify-trustd/trustify-ui,trustify-trustd/ui-console --release"
+
+          if [[ "${{ matrix.edition }}" == "-pm" ]]; then
+            OPTS="$OPTS --features pm"
+          fi
+
+          OPTS="$OPTS ${{ matrix.args }}"
+
+          if [[ -n "${{ matrix.target }}" ]]; then
+            OPTS="$OPTS --target=${{ matrix.target }}"
+          fi
+
+          if [[ "${{ matrix.target }}" == x86_64-unknown-linux-gnu ]]; then
+            capture="$RUNNER_TEMP/trustd-native-v1"
+            evidence=$(mktemp -d "$RUNNER_TEMP/trustd-native.XXXXXX")
+            mkdir -p "$capture"
+            export TRUSTD_LINK_MAP_V1="$evidence/trustd.map"
+            cargo build --locked --release --manifest-path tools/sbom/Cargo.toml --target-dir "$capture/tool"
+            export TRUSTD_COMPILE_RECORDER="$capture/tool/release/trustify-native-sbom"
+            export CC_x86_64_unknown_linux_gnu="$capture/cc"
+            export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="$capture/linker"
+            echo "TRUSTD_NATIVE_EVIDENCE=$evidence" >> "$GITHUB_ENV"
+            echo "TRUSTD_NATIVE_TOOL=$TRUSTD_COMPILE_RECORDER" >> "$GITHUB_ENV"
+            echo "TRUSTD_NATIVE_BINARY=target/${{ matrix.target }}/release/trustd" >> "$GITHUB_ENV"
+            cat > "$CC_x86_64_unknown_linux_gnu" <<'SH'
+          #!/bin/sh
+          exec "$TRUSTD_COMPILE_RECORDER" record-cc /usr/bin/cc "$@"
+          SH
+            cat > "$CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER" <<'SH'
+          #!/bin/sh
+          exec "$TRUSTD_COMPILE_RECORDER" record-link /usr/bin/cc "$@"
+          SH
+            chmod +x "$CC_x86_64_unknown_linux_gnu" "$CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER"
+            ${CMD} build ${OPTS} --message-format=json-render-diagnostics > "$evidence/cargo.jsonl"
+          else
+            ${CMD} build ${OPTS}
+          fi
+      - name: Install cargo-cyclonedx
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cargo binstall -y cargo-cyclonedx --force
+      - name: Create SBOM
+        shell: bash
+        run: |
+          cargo cyclonedx -v --spec-version 1.5 --format json --describe binaries --target "${{ matrix.target }}"
+
+          if [[ -n "${TRUSTD_NATIVE_BINARY:-}" ]]; then
+            # Bind the CycloneDX produced by this job before handing it to enrichment.
+            digest=$(sha256sum "$TRUSTD_NATIVE_BINARY" | cut -d ' ' -f 1)
+            jq --arg digest "$digest" '
+              if any(.metadata.component.hashes[]?; .alg == "SHA-256") then .
+              else .metadata.component.hashes += [{alg: "SHA-256", content: $digest}]
+              end
+            ' trustd/trustd_bin.cdx.json > "$TRUSTD_NATIVE_EVIDENCE/base.cdx.json"
+            mv "$TRUSTD_NATIVE_EVIDENCE/base.cdx.json" trustd/trustd_bin.cdx.json
+          fi
+
+          mv trustd/trustd_bin.cdx.json "upload/trustd${{ matrix.edition }}-0.0.0-proof-${{ matrix.target }}.cdx.json"
+          mv xtask/xtask_bin.cdx.json "upload/xtask${{ matrix.edition }}-0.0.0-proof-${{ matrix.target }}.cdx.json"
+      - name: Enrich trustd SBOM with linked native libraries
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          EDITION_SUFFIX: ${{ matrix.edition }}
+        run: |
+          evidence="$TRUSTD_NATIVE_EVIDENCE"
+          binary="$TRUSTD_NATIVE_BINARY"
+          revision=$(git rev-parse HEAD)
+          edition=standard
+          if [[ "$EDITION_SUFFIX" == -pm ]]; then
+            edition=pm
+          fi
+
+          tool="$TRUSTD_NATIVE_TOOL"
+          "$tool" inventory --binary "$binary" --map "$evidence/trustd.map" \
+            --cargo-messages "$evidence/cargo.jsonl" --lock Cargo.lock \
+            --registry "${CARGO_HOME:-$HOME/.cargo}/registry" --revision "$revision" \
+            --edition "$edition" --output "$evidence/inventory.json"
+
+          args=(--inventory "$evidence/inventory.json" --binary "$binary" --revision "$revision"
+                --target "$TARGET" --edition "$edition")
+          "$tool" enrich "${args[@]}" --cyclonedx "upload/$dirname.cdx.json" \
+            --output "$evidence/trustd.cdx.json"
+          "$tool" enrich "${args[@]}" --spdx \
+            --source-date-epoch "$(git show -s --format=%ct HEAD)" --output "upload/$dirname.spdx.json"
+          mv "$evidence/trustd.cdx.json" "upload/$dirname.cdx.json"
+      - name: Move binary
+        shell: bash
+        run: |
+
+          for output_binary_name in trustd xtask; do
+
+            download_binary_name="${output_binary_name}${{ matrix.edition }}"
+            dirname="${output_binary_name}${{ matrix.edition }}-0.0.0-proof-${{ matrix.target }}"
+
+            mkdir -p "pack/$dirname"
+
+            # if we have an alternate target, there is a sub-directory
+            if [[ "$output_binary_name" == trustd && -n "${TRUSTD_NATIVE_BINARY:-}" ]]; then
+              SRC="$TRUSTD_NATIVE_BINARY"
+            elif [[ -f "target/release/${output_binary_name}${{ matrix.ext }}" ]]; then
+              SRC="target/release/${output_binary_name}${{ matrix.ext }}"
+            elif [[ -f "target/${{ matrix.target }}/release/${output_binary_name}${{ matrix.ext }}" ]]; then
+              SRC="target/${{ matrix.target }}/release/${output_binary_name}${{ matrix.ext }}"
+            else
+              echo "Unable to find output"
+              find target
+              false # stop build
+            fi
+
+            # stage for upload
+            mv -v "${SRC}" "pack/${dirname}/${download_binary_name}${{ matrix.ext }}"
+            cp LICENSE "pack/${dirname}/"
+
+          done
+      - name: Archive
+        working-directory: pack
+        shell: bash
+        run: |
+          for dir in */; do
+            # Remove trailing slash from directory name
+            dirname=${dir%/}
+
+            # Create a zip file for the sub-directory
+            if [[ "${{matrix.archive}}" == "zip" ]]; then
+              7z a "../upload/${dirname}.zip" "$dir"
+            else
+              tar czvf ../upload/${dirname}.tar.gz "$dir"
+            fi
+          done
+      - name: Verify cold packaged binary and SBOMs
+        shell: bash
+        env:
+          ROUND: cold
+          EDITION: ${{ matrix.edition }}
+        run: |
+          set -euo pipefail
+          out="proof/$ROUND"
+          mkdir -p "$out"
+          find upload -type f -maxdepth 1 -exec basename {} \; | LC_ALL=C sort > "$out/files.txt"
+          xtask=${dirname/#trustd/xtask}
+          printf '%s\n' "$dirname.cdx.json" "$dirname.spdx.json" "$dirname.tar.gz" "$xtask.cdx.json" "$xtask.tar.gz" | LC_ALL=C sort > "$out/expected.txt"
+          diff -u "$out/expected.txt" "$out/files.txt"
+          member="$dirname/trustd${EDITION}"
+          payload=$(tar -xOf "upload/$dirname.tar.gz" "$member" | sha256sum | cut -d ' ' -f 1)
+          receipt="$TRUSTD_NATIVE_EVIDENCE/trustd.map.native-v2.json"
+          map_digest=$(sha256sum "$TRUSTD_NATIVE_EVIDENCE/trustd.map" | cut -d ' ' -f 1)
+          revision=$(git rev-parse HEAD)
+          jq -e --arg digest "$payload" --arg map "$map_digest" --arg revision "$revision" '.binary_sha256 == $digest and .link_map_sha256 == $map and .revision == $revision' "$receipt" >/dev/null
+          jq -e --arg digest "$payload" 'any(.metadata.component.hashes[]; .alg=="SHA-256" and .content==$digest)' "upload/$dirname.cdx.json" >/dev/null
+          jq -e --arg digest "$payload" 'any(.packages[] | select(.SPDXID=="SPDXRef-trustd") | .checksums[]; .algorithm=="SHA256" and .checksumValue==$digest)' "upload/$dirname.spdx.json" >/dev/null
+          jq -S '[(.components[] | del(.members))] | sort_by(.name, .source_path)' "$TRUSTD_NATIVE_EVIDENCE/inventory.json" > "$out/components.json"
+          jq '{binary_sha256,link_map_sha256,revision}' "$receipt" > "$out/receipt.json"
+          (cd upload && sha256sum "${dirname}.cdx.json" "${dirname}.spdx.json" "${dirname}.tar.gz") > "$out/output.sha256"
+          jq -s '[.[] | select(.reason=="compiler-artifact" and .fresh == true) | .target.name] | unique' "$TRUSTD_NATIVE_EVIDENCE/cargo.jsonl" > "$out/fresh.json"
+          if [[ "$ROUND" == warm ]]; then
+            jq -e 'index("libgit2_sys") != null and index("zstd_sys") != null' "$out/fresh.json" >/dev/null
+            diff -u proof/cold/components.json "$out/components.json"
+            diff -u proof/cold/files.txt "$out/files.txt"
+          fi
+      - name: Keep cold staged artifacts
+        shell: bash
+        run: |-
+          mv pack proof/cold/pack
+          mv upload proof/cold/upload
+          mkdir upload
+      - name: Build | Build
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -x
+
+          CMD="cargo"
+
+          # build options
+
+          OPTS="--no-default-features --features trustify-trustd/trustify-ui,trustify-trustd/ui-console --release"
+
+          if [[ "${{ matrix.edition }}" == "-pm" ]]; then
+            OPTS="$OPTS --features pm"
+          fi
+
+          OPTS="$OPTS ${{ matrix.args }}"
+
+          if [[ -n "${{ matrix.target }}" ]]; then
+            OPTS="$OPTS --target=${{ matrix.target }}"
+          fi
+
+          if [[ "${{ matrix.target }}" == x86_64-unknown-linux-gnu ]]; then
+            capture="$RUNNER_TEMP/trustd-native-v1"
+            evidence=$(mktemp -d "$RUNNER_TEMP/trustd-native.XXXXXX")
+            mkdir -p "$capture"
+            export TRUSTD_LINK_MAP_V1="$evidence/trustd.map"
+            cargo build --locked --release --manifest-path tools/sbom/Cargo.toml --target-dir "$capture/tool"
+            export TRUSTD_COMPILE_RECORDER="$capture/tool/release/trustify-native-sbom"
+            export CC_x86_64_unknown_linux_gnu="$capture/cc"
+            export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="$capture/linker"
+            echo "TRUSTD_NATIVE_EVIDENCE=$evidence" >> "$GITHUB_ENV"
+            echo "TRUSTD_NATIVE_TOOL=$TRUSTD_COMPILE_RECORDER" >> "$GITHUB_ENV"
+            echo "TRUSTD_NATIVE_BINARY=target/${{ matrix.target }}/release/trustd" >> "$GITHUB_ENV"
+            cat > "$CC_x86_64_unknown_linux_gnu" <<'SH'
+          #!/bin/sh
+          exec "$TRUSTD_COMPILE_RECORDER" record-cc /usr/bin/cc "$@"
+          SH
+            cat > "$CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER" <<'SH'
+          #!/bin/sh
+          exec "$TRUSTD_COMPILE_RECORDER" record-link /usr/bin/cc "$@"
+          SH
+            chmod +x "$CC_x86_64_unknown_linux_gnu" "$CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER"
+            ${CMD} build ${OPTS} --message-format=json-render-diagnostics > "$evidence/cargo.jsonl"
+          else
+            ${CMD} build ${OPTS}
+          fi
+      - name: Create SBOM
+        shell: bash
+        run: |
+          cargo cyclonedx -v --spec-version 1.5 --format json --describe binaries --target "${{ matrix.target }}"
+
+          if [[ -n "${TRUSTD_NATIVE_BINARY:-}" ]]; then
+            # Bind the CycloneDX produced by this job before handing it to enrichment.
+            digest=$(sha256sum "$TRUSTD_NATIVE_BINARY" | cut -d ' ' -f 1)
+            jq --arg digest "$digest" '
+              if any(.metadata.component.hashes[]?; .alg == "SHA-256") then .
+              else .metadata.component.hashes += [{alg: "SHA-256", content: $digest}]
+              end
+            ' trustd/trustd_bin.cdx.json > "$TRUSTD_NATIVE_EVIDENCE/base.cdx.json"
+            mv "$TRUSTD_NATIVE_EVIDENCE/base.cdx.json" trustd/trustd_bin.cdx.json
+          fi
+
+          mv trustd/trustd_bin.cdx.json "upload/trustd${{ matrix.edition }}-0.0.0-proof-${{ matrix.target }}.cdx.json"
+          mv xtask/xtask_bin.cdx.json "upload/xtask${{ matrix.edition }}-0.0.0-proof-${{ matrix.target }}.cdx.json"
+      - name: Enrich trustd SBOM with linked native libraries
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          EDITION_SUFFIX: ${{ matrix.edition }}
+        run: |
+          evidence="$TRUSTD_NATIVE_EVIDENCE"
+          binary="$TRUSTD_NATIVE_BINARY"
+          revision=$(git rev-parse HEAD)
+          edition=standard
+          if [[ "$EDITION_SUFFIX" == -pm ]]; then
+            edition=pm
+          fi
+
+          tool="$TRUSTD_NATIVE_TOOL"
+          "$tool" inventory --binary "$binary" --map "$evidence/trustd.map" \
+            --cargo-messages "$evidence/cargo.jsonl" --lock Cargo.lock \
+            --registry "${CARGO_HOME:-$HOME/.cargo}/registry" --revision "$revision" \
+            --edition "$edition" --output "$evidence/inventory.json"
+
+          args=(--inventory "$evidence/inventory.json" --binary "$binary" --revision "$revision"
+                --target "$TARGET" --edition "$edition")
+          "$tool" enrich "${args[@]}" --cyclonedx "upload/$dirname.cdx.json" \
+            --output "$evidence/trustd.cdx.json"
+          "$tool" enrich "${args[@]}" --spdx \
+            --source-date-epoch "$(git show -s --format=%ct HEAD)" --output "upload/$dirname.spdx.json"
+          mv "$evidence/trustd.cdx.json" "upload/$dirname.cdx.json"
+      - name: Move binary
+        shell: bash
+        run: |
+
+          for output_binary_name in trustd xtask; do
+
+            download_binary_name="${output_binary_name}${{ matrix.edition }}"
+            dirname="${output_binary_name}${{ matrix.edition }}-0.0.0-proof-${{ matrix.target }}"
+
+            mkdir -p "pack/$dirname"
+
+            # if we have an alternate target, there is a sub-directory
+            if [[ "$output_binary_name" == trustd && -n "${TRUSTD_NATIVE_BINARY:-}" ]]; then
+              SRC="$TRUSTD_NATIVE_BINARY"
+            elif [[ -f "target/release/${output_binary_name}${{ matrix.ext }}" ]]; then
+              SRC="target/release/${output_binary_name}${{ matrix.ext }}"
+            elif [[ -f "target/${{ matrix.target }}/release/${output_binary_name}${{ matrix.ext }}" ]]; then
+              SRC="target/${{ matrix.target }}/release/${output_binary_name}${{ matrix.ext }}"
+            else
+              echo "Unable to find output"
+              find target
+              false # stop build
+            fi
+
+            # stage for upload
+            mv -v "${SRC}" "pack/${dirname}/${download_binary_name}${{ matrix.ext }}"
+            cp LICENSE "pack/${dirname}/"
+
+          done
+      - name: Archive
+        working-directory: pack
+        shell: bash
+        run: |
+          for dir in */; do
+            # Remove trailing slash from directory name
+            dirname=${dir%/}
+
+            # Create a zip file for the sub-directory
+            if [[ "${{matrix.archive}}" == "zip" ]]; then
+              7z a "../upload/${dirname}.zip" "$dir"
+            else
+              tar czvf ../upload/${dirname}.tar.gz "$dir"
+            fi
+          done
+      - name: Verify warm packaged binary and SBOMs
+        shell: bash
+        env:
+          ROUND: warm
+          EDITION: ${{ matrix.edition }}
+        run: |
+          set -euo pipefail
+          out="proof/$ROUND"
+          mkdir -p "$out"
+          find upload -type f -maxdepth 1 -exec basename {} \; | LC_ALL=C sort > "$out/files.txt"
+          xtask=${dirname/#trustd/xtask}
+          printf '%s\n' "$dirname.cdx.json" "$dirname.spdx.json" "$dirname.tar.gz" "$xtask.cdx.json" "$xtask.tar.gz" | LC_ALL=C sort > "$out/expected.txt"
+          diff -u "$out/expected.txt" "$out/files.txt"
+          member="$dirname/trustd${EDITION}"
+          payload=$(tar -xOf "upload/$dirname.tar.gz" "$member" | sha256sum | cut -d ' ' -f 1)
+          receipt="$TRUSTD_NATIVE_EVIDENCE/trustd.map.native-v2.json"
+          map_digest=$(sha256sum "$TRUSTD_NATIVE_EVIDENCE/trustd.map" | cut -d ' ' -f 1)
+          revision=$(git rev-parse HEAD)
+          jq -e --arg digest "$payload" --arg map "$map_digest" --arg revision "$revision" '.binary_sha256 == $digest and .link_map_sha256 == $map and .revision == $revision' "$receipt" >/dev/null
+          jq -e --arg digest "$payload" 'any(.metadata.component.hashes[]; .alg=="SHA-256" and .content==$digest)' "upload/$dirname.cdx.json" >/dev/null
+          jq -e --arg digest "$payload" 'any(.packages[] | select(.SPDXID=="SPDXRef-trustd") | .checksums[]; .algorithm=="SHA256" and .checksumValue==$digest)' "upload/$dirname.spdx.json" >/dev/null
+          jq -S '[(.components[] | del(.members))] | sort_by(.name, .source_path)' "$TRUSTD_NATIVE_EVIDENCE/inventory.json" > "$out/components.json"
+          jq '{binary_sha256,link_map_sha256,revision}' "$receipt" > "$out/receipt.json"
+          (cd upload && sha256sum "${dirname}.cdx.json" "${dirname}.spdx.json" "${dirname}.tar.gz") > "$out/output.sha256"
+          jq -s '[.[] | select(.reason=="compiler-artifact" and .fresh == true) | .target.name] | unique' "$TRUSTD_NATIVE_EVIDENCE/cargo.jsonl" > "$out/fresh.json"
+          if [[ "$ROUND" == warm ]]; then
+            jq -e 'index("libgit2_sys") != null and index("zstd_sys") != null' "$out/fresh.json" >/dev/null
+            diff -u proof/cold/components.json "$out/components.json"
+            diff -u proof/cold/files.txt "$out/files.txt"
+          fi
+      - name: Retain verification results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: verification${{ matrix.edition }}
+          path: |-
+            proof/*/*.json
+            proof/*/*.txt
+            proof/*/*.sha256
+          if-no-files-found: warn
+    if: github.repository == 'ruromero/trustify'
